@@ -88,10 +88,19 @@ func (r *SQLRepository) CanAgentAccessFile(ctx context.Context, agentID, fileID 
 				JOIN tasks t ON t.id = ta.task_id
 				WHERE ta.file_id = ? AND (t.assignee_id = ? OR t.assigner_id = ?)
 			)
+			OR EXISTS (
+				WITH RECURSIVE owned_tree(id) AS (
+					SELECT id FROM tasks WHERE assignee_id = ?
+					UNION ALL
+					SELECT t.id FROM tasks t JOIN owned_tree ot ON t.parent_task_id = ot.id
+				)
+				SELECT 1 FROM task_attachments ta
+				WHERE ta.file_id = ? AND ta.task_id IN (SELECT id FROM owned_tree)
+			)
 		) THEN 1 ELSE 0 END
 	`)
 	var direct int
-	if err := r.db.Executor(ctx).QueryRowContext(ctx, qDirect, fileID, agentID, fileID, agentID, fileID, agentID, agentID).Scan(&direct); err != nil {
+	if err := r.db.Executor(ctx).QueryRowContext(ctx, qDirect, fileID, agentID, fileID, agentID, fileID, agentID, agentID, agentID, fileID).Scan(&direct); err != nil {
 		return false, apperr.Internal("check direct file access", err)
 	}
 	if direct != 0 {

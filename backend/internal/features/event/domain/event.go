@@ -19,6 +19,8 @@ const (
 	EventTaskUserFeedback        = "task.user_feedback"
 	EventTaskCancelled           = "task.cancelled"
 	EventTaskDepsUpdated         = "task.deps_updated"
+	EventTaskReviewApproved      = "task.review_approved"
+	EventTaskReviewRejected      = "task.review_rejected"
 )
 
 // TaskRef is a task reference appended as a Markdown link at the end of event content.

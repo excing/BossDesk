@@ -47,7 +47,7 @@ func (s *Service) Bootstrap(ctx context.Context) error {
 			IsSystem:    true,
 			Permissions: []string{
 				domain.PermTaskReadOwn, domain.PermTaskClaim, domain.PermTaskUpdateOwn, domain.PermTaskSubmitOwn,
-				domain.PermFileUpload, domain.PermFileDownload,
+				domain.PermTaskReview, domain.PermFileUpload, domain.PermFileDownload,
 			},
 			CreatedAt: now,
 			UpdatedAt: now,
@@ -60,7 +60,7 @@ func (s *Service) Bootstrap(ctx context.Context) error {
 			IsSystem:    true,
 			Permissions: []string{
 				domain.PermTaskReadOwn, domain.PermTaskClaim, domain.PermTaskUpdateOwn, domain.PermTaskSubmitOwn,
-				domain.PermTaskCreate, domain.PermTaskSplit, domain.PermTaskManageDeps,
+				domain.PermTaskCreate, domain.PermTaskSplit, domain.PermTaskManageDeps, domain.PermTaskReview,
 				domain.PermFileUpload, domain.PermFileDownload,
 			},
 			CreatedAt: now,
@@ -74,7 +74,7 @@ func (s *Service) Bootstrap(ctx context.Context) error {
 			IsSystem:    true,
 			Permissions: []string{
 				domain.PermTaskReadOwn, domain.PermTaskClaim, domain.PermTaskUpdateOwn, domain.PermTaskSubmitOwn,
-				domain.PermTaskCreate, domain.PermTaskSplit, domain.PermTaskManageDeps,
+				domain.PermTaskCreate, domain.PermTaskSplit, domain.PermTaskManageDeps, domain.PermTaskReview,
 				domain.PermFileUpload, domain.PermFileDownload,
 			},
 			CreatedAt: now,

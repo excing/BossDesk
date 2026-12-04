@@ -81,7 +81,8 @@ func newAgentMCPServer(
 	})
 
 	type listTasksArgs struct {
-		Scope           string `json:"scope,omitempty" jsonschema:"assigned (default) or dispatched"`
+		Scope           string `json:"scope,omitempty" jsonschema:"assigned (default), dispatched, or tree"`
+		RootTaskID      string `json:"root_task_id,omitempty" jsonschema:"Optional filter by root task UUID"`
 		Status          string `json:"status,omitempty" jsonschema:"Optional filter: blocked, ready, in_progress, reopened, completed, failed, cancelled"`
 		HasUnreadEvents *bool  `json:"has_unread_events,omitempty" jsonschema:"Optional filter for tasks with unread inbox events"`
 		SortBy          string `json:"sort_by,omitempty" jsonschema:"created_at (default), priority, or due_at"`
@@ -90,7 +91,7 @@ func newAgentMCPServer(
 	}
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "list_my_tasks",
-		Description: "List tasks assigned to (or dispatched by) this agent, including unread event counts and child subtask completion summary.",
+		Description: "List tasks assigned to (or dispatched by, or in subtree of) this agent, including unread event counts and child subtask completion summary.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, args listTasksArgs) (*mcp.CallToolResult, any, error) {
 		limit := args.Limit
 		if limit <= 0 || limit > 200 {
@@ -98,6 +99,7 @@ func newAgentMCPServer(
 		}
 		res, err := taskSvc.ListTasks(ctx, principal, taskdomain.ListFilter{
 			Scope:           args.Scope,
+			RootTaskID:      args.RootTaskID,
 			Status:          args.Status,
 			HasUnreadEvents: args.HasUnreadEvents,
 			SortBy:          args.SortBy,
@@ -261,6 +263,24 @@ func newAgentMCPServer(
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, args ackEventsArgs) (*mcp.CallToolResult, any, error) {
 		count, err := eventSvc.MarkRead(ctx, principal.ActorID, args.EventIDs)
 		return formatToolResult(map[string]int64{"marked_read": count}, err)
+	})
+
+	type reviewTaskArgs struct {
+		TaskID           string `json:"task_id" jsonschema:"Target completed task UUID to review"`
+		Decision         string `json:"decision" jsonschema:"approved or rejected"`
+		Reason           string `json:"reason,omitempty" jsonschema:"Required explanation when decision is rejected"`
+		DownstreamTaskID string `json:"downstream_task_id,omitempty" jsonschema:"Optional active downstream task UUID owned by you that depends on task_id"`
+	}
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "review_task",
+		Description: "Approve or reject a completed prerequisite task (or any descendant task in your node task subtree). Rejecting reopens both the reviewed task and affected downstream tasks.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, args reviewTaskArgs) (*mcp.CallToolResult, any, error) {
+		res, err := taskSvc.ReviewTask(ctx, principal, args.TaskID, taskapp.ReviewCommand{
+			Decision:         args.Decision,
+			Reason:           args.Reason,
+			DownstreamTaskID: args.DownstreamTaskID,
+		})
+		return formatToolResult(res, err)
 	})
 
 	registerResources(srv, principal, agentSvc, taskSvc, eventSvc)

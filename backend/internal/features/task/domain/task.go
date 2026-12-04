@@ -34,15 +34,28 @@ const (
 	AttachmentDeliverable = "deliverable"
 )
 
+// Review statuses (independent from task execution status).
+const (
+	ReviewPending  = "pending"
+	ReviewApproved = "approved"
+	ReviewRejected = "rejected"
+	ReviewReopened = "reopened"
+)
+
 // Task is the core aggregate root.
 type Task struct {
 	ID               string  `json:"id"`
 	SeqNo            int64   `json:"seq_no"`
+	RootTaskID       *string `json:"root_task_id"`
 	ParentTaskID     *string `json:"parent_task_id"`
 	Title            string  `json:"title"`
 	Description      string  `json:"description"`
 	Priority         string  `json:"priority"`
 	Status           string  `json:"status"`
+	ReviewStatus     string  `json:"review_status"`
+	ReviewReason     string  `json:"review_reason"`
+	ReviewerID       *string `json:"reviewer_id"`
+	ReviewedAt       *int64  `json:"reviewed_at"`
 	Progress         int     `json:"progress"`
 	ProgressNote     string  `json:"progress_note"`
 	CreatorID        string  `json:"creator_id"`
@@ -114,16 +127,18 @@ type PrerequisiteDeliverable struct {
 
 // ListFilter filters task queries.
 type ListFilter struct {
-	Scope           string // "assigned" (default for agents) | "dispatched"
-	AssigneeID      string
-	AssignerID      string
-	CallerActorID   string
-	HasUnreadEvents *bool
-	Status          string
-	ParentTaskID    string
-	SortBy          string // "created_at" (default), "priority", "due_at"
-	Limit           int
-	Offset          int
+	Scope            string // "assigned" (default for agents) | "dispatched" | "tree"
+	AssigneeID       string
+	AssignerID       string
+	RootTaskID       string
+	TreeOwnerActorID string
+	CallerActorID    string
+	HasUnreadEvents  *bool
+	Status           string
+	ParentTaskID     string
+	SortBy           string // "created_at" (default), "priority", "due_at"
+	Limit            int
+	Offset           int
 }
 
 // JevRoleInfo describes a role's human/LLM-readable identity for Jev matching.

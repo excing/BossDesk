@@ -203,6 +203,7 @@ func buildRouter(
 		r.Post("/tasks/{id}/feedback", taskH.SendFeedback)
 		r.Patch("/tasks/{id}/reassign", taskH.Reassign)
 		r.Put("/tasks/{id}/dependencies", taskH.UpdateDependencies)
+		r.Post("/tasks/{id}/review", taskH.Review)
 		r.Post("/tasks/{id}/cancel", taskH.Cancel)
 
 		r.Get("/events", eventH.ListInbox)
@@ -222,6 +223,7 @@ func buildRouter(
 		r.Post("/tasks/{id}/claim", taskH.Claim)
 		r.Patch("/tasks/{id}/progress", taskH.UpdateProgress)
 		r.Post("/tasks/{id}/submit", taskH.Submit)
+		r.Post("/tasks/{id}/review", taskH.Review)
 
 		r.Get("/events", eventH.ListInbox)
 		r.Post("/events/ack", eventH.Ack)

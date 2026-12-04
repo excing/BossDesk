@@ -56,6 +56,20 @@ type SubmitCommand struct {
 	DeliverableFileIDs []string        `json:"deliverable_file_ids"`
 }
 
+// ReviewCommand records an approval or rejection review on a completed task.
+type ReviewCommand struct {
+	Decision         string `json:"decision"`           // "approved" or "rejected"
+	Reason           string `json:"reason"`             // required when decision == "rejected"
+	DownstreamTaskID string `json:"downstream_task_id"` // optional hint when caller is an active downstream executor
+}
+
+// ReviewResult returns the updated reviewed task and any downstream/ancestor tasks reopened on rejection.
+type ReviewResult struct {
+	ReviewedTask       domain.Task   `json:"reviewed_task"`
+	ReopenedDownstream []domain.Task `json:"reopened_downstream"`
+	ReopenedAncestors  []domain.Task `json:"reopened_ancestors"`
+}
+
 // FeedbackCommand records admin intervention/feedback on a task.
 type FeedbackCommand struct {
 	Message string   `json:"message"`
@@ -162,7 +176,7 @@ func (s *Service) CreateTask(ctx context.Context, principal httpkit.Principal, c
 
 	var created domain.Task
 	if err := s.db.WithTx(ctx, func(ctx context.Context) error {
-		preds, allCompleted, err := s.validatePredecessors(ctx, principal, "", predIDs)
+		preds, allCompleted, err := s.validatePredecessors(ctx, principal, "", nil, predIDs)
 		if err != nil {
 			return err
 		}
@@ -179,13 +193,16 @@ func (s *Service) CreateTask(ctx context.Context, principal httpkit.Principal, c
 		if principal.IsAdmin {
 			sender = "admin"
 		}
+		taskID := db.NewID()
 		created = domain.Task{
-			ID:           db.NewID(),
+			ID:           taskID,
 			SeqNo:        seq,
+			RootTaskID:   &taskID,
 			Title:        cmd.Title,
 			Description:  cmd.Description,
 			Priority:     priority,
 			Status:       status,
+			ReviewStatus: domain.ReviewPending,
 			CreatorID:    sender,
 			AssignerID:   sender,
 			AssigneeID:   &assigneeID,
@@ -250,6 +267,10 @@ func (s *Service) SplitTask(ctx context.Context, principal httpkit.Principal, pa
 	if principal.IsAdmin {
 		sender = "admin"
 	}
+	rootID := parent.ID
+	if parent.RootTaskID != nil && *parent.RootTaskID != "" {
+		rootID = *parent.RootTaskID
+	}
 
 	var created []domain.Task
 	if err := s.db.WithTx(ctx, func(ctx context.Context) error {
@@ -285,7 +306,7 @@ func (s *Service) SplitTask(ctx context.Context, principal httpkit.Principal, pa
 				return apperr.Forbidden("missing permission: " + rbacdomain.PermTaskManageDeps)
 			}
 
-			preds, allCompleted, err := s.validatePredecessors(ctx, principal, "", predIDs)
+			preds, allCompleted, err := s.validatePredecessors(ctx, principal, "", &parent.ID, predIDs)
 			if err != nil {
 				return err
 			}
@@ -303,11 +324,13 @@ func (s *Service) SplitTask(ctx context.Context, principal httpkit.Principal, pa
 			sub := domain.Task{
 				ID:           db.NewID(),
 				SeqNo:        seq,
+				RootTaskID:   &rootID,
 				ParentTaskID: &pid,
 				Title:        spec.Title,
 				Description:  spec.Description,
 				Priority:     priority,
 				Status:       status,
+				ReviewStatus: domain.ReviewPending,
 				CreatorID:    sender,
 				AssignerID:   sender,
 				AssigneeID:   &aid,
@@ -357,17 +380,28 @@ func (s *Service) SplitTask(ctx context.Context, principal httpkit.Principal, pa
 func (s *Service) ListTasks(ctx context.Context, principal httpkit.Principal, filter domain.ListFilter) ([]TaskListItem, error) {
 	filter.CallerActorID = principal.ActorID
 	if !principal.IsAdmin {
-		if strings.EqualFold(strings.TrimSpace(filter.Scope), "dispatched") {
+		scope := strings.ToLower(strings.TrimSpace(filter.Scope))
+		switch scope {
+		case "dispatched":
 			if !principal.HasPermission(rbacdomain.PermTaskCreate) && !principal.HasPermission(rbacdomain.PermTaskSplit) {
 				return nil, apperr.Forbidden("missing permission to view dispatched tasks")
 			}
 			filter.AssigneeID = ""
+			filter.TreeOwnerActorID = ""
 			filter.AssignerID = principal.ActorID
-		} else {
+		case "tree":
+			if !principal.HasPermission(rbacdomain.PermTaskReadOwn) && !principal.HasPermission(rbacdomain.PermTaskReview) {
+				return nil, apperr.Forbidden("missing permission to view subtree tasks")
+			}
+			filter.AssigneeID = ""
+			filter.AssignerID = ""
+			filter.TreeOwnerActorID = principal.ActorID
+		default:
 			if !principal.HasPermission(rbacdomain.PermTaskReadOwn) {
 				return nil, apperr.Forbidden("missing permission: " + rbacdomain.PermTaskReadOwn)
 			}
 			filter.AssignerID = ""
+			filter.TreeOwnerActorID = ""
 			filter.AssigneeID = principal.ActorID
 		}
 	}
@@ -410,7 +444,8 @@ func (s *Service) ListTasks(ctx context.Context, principal httpkit.Principal, fi
 func (s *Service) GetTaskDetail(ctx context.Context, principal httpkit.Principal, taskID string) (*TaskDetail, error) {
 	if !principal.HasPermission(rbacdomain.PermTaskReadOwn) &&
 		!principal.HasPermission(rbacdomain.PermTaskCreate) &&
-		!principal.HasPermission(rbacdomain.PermTaskSplit) {
+		!principal.HasPermission(rbacdomain.PermTaskSplit) &&
+		!principal.HasPermission(rbacdomain.PermTaskReview) {
 		return nil, apperr.Forbidden("missing permission: " + rbacdomain.PermTaskReadOwn)
 	}
 	t, err := s.repo.FindByID(ctx, taskID)
@@ -422,7 +457,11 @@ func (s *Service) GetTaskDetail(ctx context.Context, principal httpkit.Principal
 	}
 	isAssignee := t.AssigneeID != nil && *t.AssigneeID == principal.ActorID
 	isAssigner := t.AssignerID == principal.ActorID
-	if !principal.IsAdmin && !isAssignee && !isAssigner {
+	_, isAncestorAssignee, err := s.findAncestorAssignee(ctx, *t, principal.ActorID)
+	if err != nil {
+		return nil, err
+	}
+	if !principal.IsAdmin && !isAssignee && !isAssigner && !isAncestorAssignee {
 		return nil, apperr.Forbidden("task is not accessible to this agent")
 	}
 
@@ -490,6 +529,9 @@ func (s *Service) ClaimTask(ctx context.Context, principal httpkit.Principal, ta
 		if t.Status != domain.StatusReady && t.Status != domain.StatusReopened {
 			return apperr.InvalidState("only ready or reopened tasks can be claimed")
 		}
+		if err := s.ensurePredecessorsCompleted(ctx, t.ID); err != nil {
+			return err
+		}
 		now := db.NowMs()
 		t.Status = domain.StatusInProgress
 		if t.StartedAt == nil {
@@ -530,6 +572,11 @@ func (s *Service) UpdateProgress(ctx context.Context, principal httpkit.Principa
 		}
 		if t.Status != domain.StatusInProgress && t.Status != domain.StatusReopened {
 			return apperr.InvalidState("task must be in_progress or reopened to update progress")
+		}
+		if t.Status == domain.StatusReopened {
+			if err := s.ensurePredecessorsCompleted(ctx, t.ID); err != nil {
+				return err
+			}
 		}
 		t.Progress = progress
 		t.ProgressNote = strings.TrimSpace(note)
@@ -587,6 +634,11 @@ func (s *Service) SubmitResult(ctx context.Context, principal httpkit.Principal,
 		if t.Status != domain.StatusInProgress && t.Status != domain.StatusReopened {
 			return apperr.InvalidState("task must be in_progress or reopened to submit result")
 		}
+		if t.Status == domain.StatusReopened {
+			if err := s.ensurePredecessorsCompleted(ctx, t.ID); err != nil {
+				return err
+			}
+		}
 		if targetStatus == domain.StatusCompleted {
 			unfinished, err := s.repo.HasUnfinishedSubtasks(ctx, t.ID)
 			if err != nil {
@@ -601,6 +653,9 @@ func (s *Service) SubmitResult(ctx context.Context, principal httpkit.Principal,
 		t.Status = targetStatus
 		if targetStatus == domain.StatusCompleted {
 			t.Progress = 100
+			if t.ReviewStatus == domain.ReviewRejected {
+				t.ReviewStatus = domain.ReviewReopened
+			}
 		}
 		summary := strings.TrimSpace(cmd.ResultSummaryMD)
 		note := strings.TrimSpace(cmd.ResultStatusNote)
@@ -771,7 +826,7 @@ func (s *Service) UpdateDependencies(ctx context.Context, principal httpkit.Prin
 		if t == nil {
 			return apperr.NotFound("task not found")
 		}
-		preds, allCompleted, err := s.validatePredecessors(ctx, principal, t.ID, predIDs)
+		preds, allCompleted, err := s.validatePredecessors(ctx, principal, t.ID, t.ParentTaskID, predIDs)
 		if err != nil {
 			return err
 		}
@@ -1038,7 +1093,287 @@ func (s *Service) verifyTargetAssignee(ctx context.Context, principal httpkit.Pr
 	return nil
 }
 
-func (s *Service) validatePredecessors(ctx context.Context, principal httpkit.Principal, selfTaskID string, predIDs []string) ([]domain.Task, bool, error) {
+// ReviewTask updates a completed task's review_status (approved/rejected) by admin, a root task assignee,
+// or an active downstream sibling task assignee. On rejection, the reviewed task and affected downstream
+// sibling tasks (including the caller's downstream task) are reset to reopened.
+func (s *Service) ReviewTask(ctx context.Context, principal httpkit.Principal, taskID string, cmd ReviewCommand) (*ReviewResult, error) {
+	decision := strings.ToLower(strings.TrimSpace(cmd.Decision))
+	if decision != domain.ReviewApproved && decision != domain.ReviewRejected {
+		return nil, apperr.InvalidInput("review decision must be 'approved' or 'rejected'")
+	}
+	reason := strings.TrimSpace(cmd.Reason)
+	if decision == domain.ReviewRejected && reason == "" {
+		return nil, apperr.InvalidInput("review reason is required when rejecting a task")
+	}
+
+	sender := principal.ActorID
+	if principal.IsAdmin {
+		sender = "admin"
+	}
+
+	result := &ReviewResult{
+		ReopenedDownstream: []domain.Task{},
+		ReopenedAncestors:  []domain.Task{},
+	}
+
+	if err := s.db.WithTx(ctx, func(ctx context.Context) error {
+		t, err := s.repo.FindByID(ctx, taskID)
+		if err != nil {
+			return err
+		}
+		if t == nil {
+			return apperr.NotFound("task not found")
+		}
+		if t.Status != domain.StatusCompleted {
+			return apperr.InvalidState("only completed tasks can be reviewed")
+		}
+
+		reviewerNodeID, callerDownstream, err := s.authorizeReview(ctx, principal, *t, strings.TrimSpace(cmd.DownstreamTaskID))
+		if err != nil {
+			return err
+		}
+
+		now := db.NowMs()
+		t.ReviewStatus = decision
+		t.ReviewReason = reason
+		t.ReviewerID = &sender
+		t.ReviewedAt = &now
+		t.UpdatedAt = now
+
+		if decision == domain.ReviewApproved {
+			if err := s.repo.UpdateFields(ctx, *t); err != nil {
+				return err
+			}
+			result.ReviewedTask = *t
+			recipients := collectTaskStakeholders(*t)
+			msg := fmt.Sprintf("Task #%d (%s) review approved by %s.", t.SeqNo, t.Title, sender)
+			if reason != "" {
+				msg += " Note: " + reason
+			}
+			_, err = s.events.Record(ctx, eventapp.RecordCommand{
+				TaskID:     &t.ID,
+				EventType:  eventdomain.EventTaskReviewApproved,
+				SenderID:   sender,
+				Message:    msg,
+				TaskRefs:   []eventdomain.TaskRef{toTaskRef(*t, "Reviewed Task", "")},
+				Recipients: recipients,
+			})
+			return err
+		}
+
+		// Rejection: reset reviewed task to reopened and record rejected review status + reason.
+		t.Status = domain.StatusReopened
+		if err := s.repo.UpdateFields(ctx, *t); err != nil {
+			return err
+		}
+		result.ReviewedTask = *t
+
+		reopenedNodes, err := s.reopenDownstreamSiblings(ctx, *t, callerDownstream, now)
+		if err != nil {
+			return err
+		}
+		reopenedAncestors, err := s.reopenCompletedAncestors(ctx, *t, reviewerNodeID, now)
+		if err != nil {
+			return err
+		}
+		result.ReopenedDownstream = reopenedNodes
+		result.ReopenedAncestors = reopenedAncestors
+
+		recipientSet := map[string]struct{}{}
+		for _, r := range collectTaskStakeholders(*t) {
+			recipientSet[r] = struct{}{}
+		}
+		refs := []eventdomain.TaskRef{toTaskRef(*t, "Rejected Task", reason)}
+		for _, dn := range reopenedNodes {
+			refs = append(refs, toTaskRef(dn, "Reopened Downstream", "waiting for reviewed task"))
+			if dn.AssigneeID != nil && *dn.AssigneeID != "" {
+				recipientSet[*dn.AssigneeID] = struct{}{}
+			}
+		}
+		for _, anc := range reopenedAncestors {
+			refs = append(refs, toTaskRef(anc, "Reopened Ancestor", "child task reopened by review"))
+			if anc.AssigneeID != nil && *anc.AssigneeID != "" {
+				recipientSet[*anc.AssigneeID] = struct{}{}
+			}
+		}
+		recipients := make([]string, 0, len(recipientSet))
+		for r := range recipientSet {
+			recipients = append(recipients, r)
+		}
+
+		msg := fmt.Sprintf("Task #%d (%s) review rejected by %s and reopened for rework. Reason: %s", t.SeqNo, t.Title, sender, reason)
+		_, err = s.events.Record(ctx, eventapp.RecordCommand{
+			TaskID:     &t.ID,
+			EventType:  eventdomain.EventTaskReviewRejected,
+			SenderID:   sender,
+			Message:    msg,
+			TaskRefs:   refs,
+			Recipients: recipients,
+		})
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (s *Service) authorizeReview(ctx context.Context, principal httpkit.Principal, target domain.Task, downstreamHintID string) (reviewerNodeID string, callerDownstream *domain.Task, err error) {
+	if principal.IsAdmin {
+		return "", nil, nil
+	}
+	if !principal.HasPermission(rbacdomain.PermTaskReview) {
+		return "", nil, apperr.Forbidden("missing permission: " + rbacdomain.PermTaskReview)
+	}
+	if target.AssigneeID != nil && *target.AssigneeID == principal.ActorID {
+		return "", nil, apperr.Forbidden("agent cannot review its own task")
+	}
+
+	if ancID, isAnc, err := s.findAncestorAssignee(ctx, target, principal.ActorID); err != nil {
+		return "", nil, err
+	} else if isAnc {
+		return ancID, nil, nil
+	}
+
+	if downstreamHintID != "" {
+		ds, err := s.repo.FindByID(ctx, downstreamHintID)
+		if err != nil {
+			return "", nil, err
+		}
+		if ds == nil || ds.AssigneeID == nil || *ds.AssigneeID != principal.ActorID {
+			return "", nil, apperr.Forbidden("downstream_task_id is not assigned to this agent")
+		}
+		if ds.Status != domain.StatusInProgress && ds.Status != domain.StatusReopened {
+			return "", nil, apperr.InvalidState("downstream task must be in_progress or reopened to review its prerequisite")
+		}
+		preds, err := s.repo.ListPredecessorIDs(ctx, ds.ID)
+		if err != nil {
+			return "", nil, err
+		}
+		for _, pid := range preds {
+			if pid == target.ID {
+				return "", ds, nil
+			}
+		}
+		return "", nil, apperr.Forbidden("target task is not a direct prerequisite of downstream_task_id")
+	}
+
+	// Auto-locate an active task owned by this agent that directly depends on target.
+	owned, err := s.repo.List(ctx, domain.ListFilter{AssigneeID: principal.ActorID, Limit: 200})
+	if err != nil {
+		return "", nil, err
+	}
+	for i := range owned {
+		cand := owned[i]
+		if cand.Status != domain.StatusInProgress && cand.Status != domain.StatusReopened {
+			continue
+		}
+		preds, err := s.repo.ListPredecessorIDs(ctx, cand.ID)
+		if err != nil {
+			return "", nil, err
+		}
+		for _, pid := range preds {
+			if pid == target.ID {
+				return "", &cand, nil
+			}
+		}
+	}
+	return "", nil, apperr.Forbidden("only admin, an ancestor node task assignee, or an active downstream prerequisite assignee can review this task")
+}
+
+func (s *Service) reopenDownstreamSiblings(ctx context.Context, rejected domain.Task, callerDownstream *domain.Task, now int64) ([]domain.Task, error) {
+	visited := map[string]struct{}{rejected.ID: {}}
+	queue := []string{rejected.ID}
+	reopened := []domain.Task{}
+
+	for len(queue) > 0 {
+		currID := queue[0]
+		queue = queue[1:]
+		succIDs, err := s.repo.ListSuccessorIDs(ctx, currID)
+		if err != nil {
+			return nil, err
+		}
+		if len(succIDs) == 0 {
+			continue
+		}
+		succMap, err := s.repo.FindByIDs(ctx, succIDs)
+		if err != nil {
+			return nil, err
+		}
+		for _, sid := range succIDs {
+			if _, seen := visited[sid]; seen {
+				continue
+			}
+			visited[sid] = struct{}{}
+			succ, ok := succMap[sid]
+			if !ok {
+				continue
+			}
+			queue = append(queue, sid)
+			// Only reset tasks that have already progressed past blocked (ready, in_progress, completed, failed).
+			if succ.Status == domain.StatusReady || succ.Status == domain.StatusInProgress ||
+				succ.Status == domain.StatusCompleted || succ.Status == domain.StatusFailed {
+				succ.Status = domain.StatusReopened
+				succ.UpdatedAt = now
+				if err := s.repo.UpdateFields(ctx, succ); err != nil {
+					return nil, err
+				}
+				reopened = append(reopened, succ)
+			}
+		}
+	}
+
+	if callerDownstream != nil {
+		if _, seen := visited[callerDownstream.ID]; !seen && callerDownstream.Status != domain.StatusReopened {
+			callerDownstream.Status = domain.StatusReopened
+			callerDownstream.UpdatedAt = now
+			if err := s.repo.UpdateFields(ctx, *callerDownstream); err != nil {
+				return nil, err
+			}
+			reopened = append(reopened, *callerDownstream)
+		}
+	}
+	return reopened, nil
+}
+
+func (s *Service) reopenCompletedAncestors(ctx context.Context, rejected domain.Task, reviewerNodeID string, now int64) ([]domain.Task, error) {
+	reopened := []domain.Task{}
+	visited := map[string]struct{}{rejected.ID: {}}
+	currParentID := rejected.ParentTaskID
+	for currParentID != nil && *currParentID != "" {
+		if _, seen := visited[*currParentID]; seen {
+			break
+		}
+		visited[*currParentID] = struct{}{}
+		anc, err := s.repo.FindByID(ctx, *currParentID)
+		if err != nil || anc == nil {
+			return reopened, err
+		}
+		// Keep the reviewing node task itself in its active execution state (e.g. in_progress).
+		if reviewerNodeID != "" && anc.ID == reviewerNodeID {
+			break
+		}
+		if anc.Status == domain.StatusCompleted {
+			anc.Status = domain.StatusReopened
+			anc.UpdatedAt = now
+			if err := s.repo.UpdateFields(ctx, *anc); err != nil {
+				return nil, err
+			}
+			reopened = append(reopened, *anc)
+		}
+		currParentID = anc.ParentTaskID
+	}
+	return reopened, nil
+}
+
+func collectTaskStakeholders(t domain.Task) []string {
+	rec := []string{t.AssignerID}
+	if t.AssigneeID != nil && *t.AssigneeID != "" {
+		rec = append(rec, *t.AssigneeID)
+	}
+	return httpkit.DedupeStrings(rec)
+}
+
+func (s *Service) validatePredecessors(ctx context.Context, principal httpkit.Principal, selfTaskID string, expectedParentID *string, predIDs []string) ([]domain.Task, bool, error) {
 	if len(predIDs) == 0 {
 		return nil, true, nil
 	}
@@ -1055,6 +1390,9 @@ func (s *Service) validatePredecessors(ctx context.Context, principal httpkit.Pr
 		p, ok := predMap[pid]
 		if !ok {
 			return nil, false, apperr.InvalidInput("predecessor task not found: " + pid)
+		}
+		if !sameOptionalID(p.ParentTaskID, expectedParentID) {
+			return nil, false, apperr.InvalidInput("predecessor task must be a sibling under the same parent task (cross-tree and parent-child dependencies are disallowed): " + pid)
 		}
 		if !principal.IsAdmin {
 			accessible := (p.AssigneeID != nil && *p.AssigneeID == principal.ActorID) ||
@@ -1173,7 +1511,7 @@ func (s *Service) unlockDownstreamTasks(ctx context.Context, completedTask domai
 	now := db.NowMs()
 	for _, sid := range succIDs {
 		succ, ok := succMap[sid]
-		if !ok || succ.Status != domain.StatusBlocked {
+		if !ok || (succ.Status != domain.StatusBlocked && succ.Status != domain.StatusReopened) {
 			continue
 		}
 		allDone, err := s.repo.AllPredecessorsCompleted(ctx, succ.ID)
@@ -1183,13 +1521,19 @@ func (s *Service) unlockDownstreamTasks(ctx context.Context, completedTask domai
 		if !allDone {
 			continue
 		}
-		succ.Status = domain.StatusReady
-		succ.UpdatedAt = now
-		if err := s.repo.UpdateFields(ctx, succ); err != nil {
-			return err
+		wasReopened := succ.Status == domain.StatusReopened
+		if !wasReopened {
+			succ.Status = domain.StatusReady
+			succ.UpdatedAt = now
+			if err := s.repo.UpdateFields(ctx, succ); err != nil {
+				return err
+			}
 		}
 		if succ.AssigneeID != nil && *succ.AssigneeID != "" {
 			msg := fmt.Sprintf("All prerequisites for task #%d (%s) are completed. The task is now ready to claim.", succ.SeqNo, succ.Title)
+			if wasReopened {
+				msg = fmt.Sprintf("Prerequisites for reopened task #%d (%s) are completed again. You can now re-claim and re-test it.", succ.SeqNo, succ.Title)
+			}
 			if _, err := s.events.Record(ctx, eventapp.RecordCommand{
 				TaskID:    &succ.ID,
 				EventType: eventdomain.EventTaskUnlocked,
@@ -1251,6 +1595,47 @@ func (s *Service) loadOwnedTask(ctx context.Context, principal httpkit.Principal
 		return nil, apperr.Forbidden("task is not assigned to this agent")
 	}
 	return t, nil
+}
+
+func (s *Service) findAncestorAssignee(ctx context.Context, t domain.Task, actorID string) (string, bool, error) {
+	visited := map[string]struct{}{t.ID: {}}
+	currParentID := t.ParentTaskID
+	for currParentID != nil && *currParentID != "" {
+		if _, seen := visited[*currParentID]; seen {
+			break
+		}
+		visited[*currParentID] = struct{}{}
+		anc, err := s.repo.FindByID(ctx, *currParentID)
+		if err != nil || anc == nil {
+			return "", false, err
+		}
+		if anc.AssigneeID != nil && *anc.AssigneeID == actorID {
+			return anc.ID, true, nil
+		}
+		currParentID = anc.ParentTaskID
+	}
+	return "", false, nil
+}
+
+func (s *Service) ensurePredecessorsCompleted(ctx context.Context, taskID string) error {
+	allDone, err := s.repo.AllPredecessorsCompleted(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	if !allDone {
+		return apperr.InvalidState("cannot execute reopened task while prerequisite tasks are not completed")
+	}
+	return nil
+}
+
+func sameOptionalID(a, b *string) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
 }
 
 func (s *Service) ensureFilesExist(ctx context.Context, fileIDs []string) error {

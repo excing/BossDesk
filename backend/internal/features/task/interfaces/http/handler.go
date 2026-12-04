@@ -29,12 +29,22 @@ func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
 	limit, offset := httpkit.ParseLimitOffset(r, 50, 200)
 	var hasUnread *bool
 	if raw := strings.TrimSpace(strings.ToLower(r.URL.Query().Get("has_unread_events"))); raw != "" {
-		v := raw == "true" || raw == "1"
-		hasUnread = &v
+		switch raw {
+		case "true", "1":
+			v := true
+			hasUnread = &v
+		case "false", "0":
+			v := false
+			hasUnread = &v
+		default:
+			httpkit.WriteError(w, r, apperr.InvalidInput("has_unread_events must be true or false"), p.IsAdmin)
+			return
+		}
 	}
 	filter := domain.ListFilter{
 		Scope:           r.URL.Query().Get("scope"),
 		AssigneeID:      r.URL.Query().Get("assignee_id"),
+		RootTaskID:      r.URL.Query().Get("root_task_id"),
 		Status:          r.URL.Query().Get("status"),
 		ParentTaskID:    r.URL.Query().Get("parent_task_id"),
 		HasUnreadEvents: hasUnread,
@@ -233,6 +243,25 @@ func (h *Handler) Cancel(w http.ResponseWriter, r *http.Request) {
 	res, err := h.svc.CancelCascade(r.Context(), p, chi.URLParam(r, "id"))
 	if err != nil {
 		httpkit.WriteError(w, r, err, true)
+		return
+	}
+	httpkit.WriteJSON(w, http.StatusOK, res)
+}
+
+func (h *Handler) Review(w http.ResponseWriter, r *http.Request) {
+	p, ok := httpkit.GetPrincipal(r.Context())
+	if !ok {
+		httpkit.WriteError(w, r, apperr.Unauthorized("authentication required"), true)
+		return
+	}
+	var cmd application.ReviewCommand
+	if err := httpkit.DecodeJSON(r, &cmd); err != nil {
+		httpkit.WriteError(w, r, err, p.IsAdmin)
+		return
+	}
+	res, err := h.svc.ReviewTask(r.Context(), p, chi.URLParam(r, "id"), cmd)
+	if err != nil {
+		httpkit.WriteError(w, r, err, p.IsAdmin)
 		return
 	}
 	httpkit.WriteJSON(w, http.StatusOK, res)

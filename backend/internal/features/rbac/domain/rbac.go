@@ -11,6 +11,7 @@ const (
 	PermTaskCreate     = "task:create"
 	PermTaskSplit      = "task:split"
 	PermTaskManageDeps = "task:manage_deps"
+	PermTaskReview     = "task:review"
 	PermFileUpload     = "file:upload"
 	PermFileDownload   = "file:download"
 )
@@ -33,6 +34,7 @@ var AllPermissions = []PermissionDef{
 	{Code: PermTaskCreate, NameEn: "Create Tasks", NameZh: "创建与派发任务", DescEn: "Create and assign tasks to agents within managed AI Teams.", DescZh: "在可管理的 AI Team 范围内创建并派发任务。"},
 	{Code: PermTaskSplit, NameEn: "Split Subtasks", NameZh: "拆解子任务", DescEn: "Split an assigned task into child subtasks for managed AI Team members.", DescZh: "将复杂任务拆分为子任务并派发给受管 AI Team 成员。"},
 	{Code: PermTaskManageDeps, NameEn: "Manage Dependencies", NameZh: "配置前置条件", DescEn: "Configure prerequisite task dependencies when creating or splitting tasks.", DescZh: "为创建或拆解的任务配置前置依赖条件。"},
+	{Code: PermTaskReview, NameEn: "Review Tasks", NameZh: "审核关联任务", DescEn: "Review prerequisite tasks or descendant tasks (when parent node task assignee) as approved or rejected.", DescZh: "对前置依赖任务或名下节点子树的下游任务标记 Review 通过或不通过。"},
 	{Code: PermFileUpload, NameEn: "Upload Files", NameZh: "上传附件", DescEn: "Upload deliverable or context files via the file API.", DescZh: "通过统一文件接口上传上下文或产出附件。"},
 	{Code: PermFileDownload, NameEn: "Download Files", NameZh: "下载附件", DescEn: "Download files attached to accessible tasks or events.", DescZh: "下载有权限访问的任务或事件所关联的附件。"},
 }

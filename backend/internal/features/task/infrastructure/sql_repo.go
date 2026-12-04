@@ -11,6 +11,12 @@ import (
 	apperr "bossdesk/internal/shared/errors"
 )
 
+const taskSelectCols = `id, seq_no, root_task_id, parent_task_id, title, description, priority, status,
+	review_status, review_reason, reviewer_id, reviewed_at,
+	progress, progress_note, creator_id, assigner_id, assignee_id, dispatch_mode,
+	due_at, started_at, completed_at, result_summary_md, result_status_note, result_payload,
+	created_at, updated_at`
+
 type SQLRepository struct {
 	db *db.Database
 }
@@ -29,20 +35,25 @@ func (r *SQLRepository) NextSeqNo(ctx context.Context) (int64, error) {
 }
 
 func (r *SQLRepository) Create(ctx context.Context, t domain.Task) error {
+	if t.ReviewStatus == "" {
+		t.ReviewStatus = domain.ReviewPending
+	}
 	q := r.db.Rebind(`
 		INSERT INTO tasks (
-			id, seq_no, parent_task_id, title, description, priority, status,
+			id, seq_no, root_task_id, parent_task_id, title, description, priority, status,
+			review_status, review_reason, reviewer_id, reviewed_at,
 			progress, progress_note, creator_id, assigner_id, assignee_id, dispatch_mode,
 			due_at, started_at, completed_at, result_summary_md, result_status_note, result_payload,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`)
 	var payload any
 	if t.ResultPayload != nil {
 		payload = *t.ResultPayload
 	}
 	if _, err := r.db.Executor(ctx).ExecContext(ctx, q,
-		t.ID, t.SeqNo, nullStr(t.ParentTaskID), t.Title, t.Description, t.Priority, t.Status,
+		t.ID, t.SeqNo, nullStr(t.RootTaskID), nullStr(t.ParentTaskID), t.Title, t.Description, t.Priority, t.Status,
+		t.ReviewStatus, t.ReviewReason, nullStr(t.ReviewerID), nullInt64(t.ReviewedAt),
 		t.Progress, t.ProgressNote, t.CreatorID, t.AssignerID, nullStr(t.AssigneeID), t.DispatchMode,
 		nullInt64(t.DueAt), nullInt64(t.StartedAt), nullInt64(t.CompletedAt),
 		nullStr(t.ResultSummaryMD), nullStr(t.ResultStatusNote), payload,
@@ -54,13 +65,7 @@ func (r *SQLRepository) Create(ctx context.Context, t domain.Task) error {
 }
 
 func (r *SQLRepository) FindByID(ctx context.Context, id string) (*domain.Task, error) {
-	q := r.db.Rebind(`
-		SELECT id, seq_no, parent_task_id, title, description, priority, status,
-		       progress, progress_note, creator_id, assigner_id, assignee_id, dispatch_mode,
-		       due_at, started_at, completed_at, result_summary_md, result_status_note, result_payload,
-		       created_at, updated_at
-		FROM tasks WHERE id = ?
-	`)
+	q := r.db.Rebind(`SELECT ` + taskSelectCols + ` FROM tasks WHERE id = ?`)
 	t, err := scanTask(r.db.Executor(ctx).QueryRowContext(ctx, q, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -81,13 +86,7 @@ func (r *SQLRepository) FindByIDs(ctx context.Context, ids []string) (map[string
 	for _, id := range ids {
 		args = append(args, id)
 	}
-	q := r.db.Rebind(`
-		SELECT id, seq_no, parent_task_id, title, description, priority, status,
-		       progress, progress_note, creator_id, assigner_id, assignee_id, dispatch_mode,
-		       due_at, started_at, completed_at, result_summary_md, result_status_note, result_payload,
-		       created_at, updated_at
-		FROM tasks WHERE id IN (` + placeholders + `)
-	`)
+	q := r.db.Rebind(`SELECT ` + taskSelectCols + ` FROM tasks WHERE id IN (` + placeholders + `)`)
 	rows, err := r.db.Executor(ctx).QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, apperr.Internal("find tasks by ids", err)
@@ -113,6 +112,21 @@ func (r *SQLRepository) List(ctx context.Context, filter domain.ListFilter) ([]d
 	if strings.TrimSpace(filter.AssignerID) != "" {
 		where = append(where, "assigner_id = ?")
 		args = append(args, strings.TrimSpace(filter.AssignerID))
+	}
+	if strings.TrimSpace(filter.RootTaskID) != "" {
+		where = append(where, "root_task_id = ?")
+		args = append(args, strings.TrimSpace(filter.RootTaskID))
+	}
+	if strings.TrimSpace(filter.TreeOwnerActorID) != "" {
+		where = append(where, `id IN (
+			WITH RECURSIVE owned_tree(id) AS (
+				SELECT id FROM tasks WHERE assignee_id = ?
+				UNION ALL
+				SELECT t.id FROM tasks t JOIN owned_tree ot ON t.parent_task_id = ot.id
+			)
+			SELECT id FROM owned_tree
+		)`)
+		args = append(args, strings.TrimSpace(filter.TreeOwnerActorID))
 	}
 	if strings.TrimSpace(filter.Status) != "" {
 		where = append(where, "status = ?")
@@ -153,10 +167,7 @@ func (r *SQLRepository) List(ctx context.Context, filter domain.ListFilter) ([]d
 	args = append(args, limit, filter.Offset)
 
 	q := r.db.Rebind(`
-		SELECT id, seq_no, parent_task_id, title, description, priority, status,
-		       progress, progress_note, creator_id, assigner_id, assignee_id, dispatch_mode,
-		       due_at, started_at, completed_at, result_summary_md, result_status_note, result_payload,
-		       created_at, updated_at
+		SELECT ` + taskSelectCols + `
 		FROM tasks ` + clause + `
 		ORDER BY ` + orderBy + `
 		LIMIT ? OFFSET ?
@@ -182,15 +193,20 @@ func (r *SQLRepository) UpdateFields(ctx context.Context, t domain.Task) error {
 	if t.ResultPayload != nil {
 		payload = *t.ResultPayload
 	}
+	if t.ReviewStatus == "" {
+		t.ReviewStatus = domain.ReviewPending
+	}
 	q := r.db.Rebind(`
 		UPDATE tasks
-		SET status = ?, progress = ?, progress_note = ?, assigner_id = ?, assignee_id = ?,
+		SET status = ?, review_status = ?, review_reason = ?, reviewer_id = ?, reviewed_at = ?,
+		    progress = ?, progress_note = ?, assigner_id = ?, assignee_id = ?,
 		    dispatch_mode = ?, started_at = ?, completed_at = ?,
 		    result_summary_md = ?, result_status_note = ?, result_payload = ?, updated_at = ?
 		WHERE id = ?
 	`)
 	if _, err := r.db.Executor(ctx).ExecContext(ctx, q,
-		t.Status, t.Progress, t.ProgressNote, t.AssignerID, nullStr(t.AssigneeID),
+		t.Status, t.ReviewStatus, t.ReviewReason, nullStr(t.ReviewerID), nullInt64(t.ReviewedAt),
+		t.Progress, t.ProgressNote, t.AssignerID, nullStr(t.AssigneeID),
 		t.DispatchMode, nullInt64(t.StartedAt), nullInt64(t.CompletedAt),
 		nullStr(t.ResultSummaryMD), nullStr(t.ResultStatusNote), payload, t.UpdatedAt, t.ID,
 	); err != nil {
@@ -408,10 +424,11 @@ type taskScanner interface {
 
 func scanTask(s taskScanner) (domain.Task, error) {
 	var t domain.Task
-	var parentID, assigneeID, resMD, resNote, resPayload sql.NullString
-	var dueAt, startedAt, completedAt sql.NullInt64
+	var rootID, parentID, reviewerID, assigneeID, resMD, resNote, resPayload sql.NullString
+	var reviewedAt, dueAt, startedAt, completedAt sql.NullInt64
 	err := s.Scan(
-		&t.ID, &t.SeqNo, &parentID, &t.Title, &t.Description, &t.Priority, &t.Status,
+		&t.ID, &t.SeqNo, &rootID, &parentID, &t.Title, &t.Description, &t.Priority, &t.Status,
+		&t.ReviewStatus, &t.ReviewReason, &reviewerID, &reviewedAt,
 		&t.Progress, &t.ProgressNote, &t.CreatorID, &t.AssignerID, &assigneeID, &t.DispatchMode,
 		&dueAt, &startedAt, &completedAt, &resMD, &resNote, &resPayload,
 		&t.CreatedAt, &t.UpdatedAt,
@@ -419,8 +436,17 @@ func scanTask(s taskScanner) (domain.Task, error) {
 	if err != nil {
 		return t, err
 	}
+	if rootID.Valid {
+		t.RootTaskID = &rootID.String
+	}
 	if parentID.Valid {
 		t.ParentTaskID = &parentID.String
+	}
+	if reviewerID.Valid {
+		t.ReviewerID = &reviewerID.String
+	}
+	if reviewedAt.Valid {
+		t.ReviewedAt = &reviewedAt.Int64
 	}
 	if assigneeID.Valid {
 		t.AssigneeID = &assigneeID.String
