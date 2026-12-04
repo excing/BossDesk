@@ -91,7 +91,7 @@ func (r *SQLRepository) CanAgentAccessFile(ctx context.Context, agentID, fileID 
 			OR EXISTS (
 				WITH RECURSIVE owned_tree(id) AS (
 					SELECT id FROM tasks WHERE assignee_id = ?
-					UNION ALL
+					UNION
 					SELECT t.id FROM tasks t JOIN owned_tree ot ON t.parent_task_id = ot.id
 				)
 				SELECT 1 FROM task_attachments ta

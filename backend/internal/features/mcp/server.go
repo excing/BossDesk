@@ -97,6 +97,10 @@ func newAgentMCPServer(
 		if limit <= 0 || limit > 200 {
 			limit = 50
 		}
+		offset := args.Offset
+		if offset < 0 {
+			offset = 0
+		}
 		res, err := taskSvc.ListTasks(ctx, principal, taskdomain.ListFilter{
 			Scope:           args.Scope,
 			RootTaskID:      args.RootTaskID,
@@ -104,7 +108,7 @@ func newAgentMCPServer(
 			HasUnreadEvents: args.HasUnreadEvents,
 			SortBy:          args.SortBy,
 			Limit:           limit,
-			Offset:          args.Offset,
+			Offset:          offset,
 		})
 		return formatToolResult(res, err)
 	})
@@ -250,7 +254,11 @@ func newAgentMCPServer(
 		if limit <= 0 || limit > 200 {
 			limit = 50
 		}
-		res, err := eventSvc.ListInbox(ctx, principal.ActorID, args.UnreadOnly, args.TaskID, limit, args.Offset)
+		offset := args.Offset
+		if offset < 0 {
+			offset = 0
+		}
+		res, err := eventSvc.ListInbox(ctx, principal.EffectiveActorID(), args.UnreadOnly, args.TaskID, limit, offset)
 		return formatToolResult(res, err)
 	})
 

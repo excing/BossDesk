@@ -260,3 +260,323 @@ func TestTaskTreeAndReviewLifecycle(t *testing.T) {
 		t.Fatalf("expected sibling successor LeafY to reset to reopened, got %v", leafYAfter["status"])
 	}
 }
+
+func TestTaskTreeReviewEdgeCasesAndFixes(t *testing.T) {
+	env := setupTestEnv(t)
+	defer env.cleanup()
+	client := env.client
+	baseURL := env.baseURL
+
+	roles := doJSON(t, client, http.MethodGet, baseURL+"/api/v1/admin/roles", env.adminToken, nil, http.StatusOK)["data"].([]any)
+	roleIDByCode := map[string]string{}
+	for _, r := range roles {
+		m := r.(map[string]any)
+		roleIDByCode[m["code"].(string)] = m["id"].(string)
+	}
+
+	// Custom role without task:review to verify 403 boundary check
+	noReviewRoleID := doJSON(t, client, http.MethodPost, baseURL+"/api/v1/admin/roles", env.adminToken, map[string]any{
+		"code":        "no_review_exec",
+		"name":        "No Review Executor",
+		"description": "Cannot review tasks",
+		"permissions": []string{"task:read_own", "task:claim", "task:update_own", "task:submit_own"},
+	}, http.StatusCreated)["data"].(map[string]any)["id"].(string)
+
+	teamID := doJSON(t, client, http.MethodPost, baseURL+"/api/v1/admin/teams", env.adminToken, map[string]any{
+		"name": "Fix Team",
+	}, http.StatusCreated)["data"].(map[string]any)["id"].(string)
+
+	createAgent := func(name, roleID string, managed bool) (string, string) {
+		payload := map[string]any{
+			"name":            name,
+			"capability_desc": name,
+			"role_ids":        []string{roleID},
+			"member_team_ids": []string{teamID},
+		}
+		if managed {
+			payload["managed_team_ids"] = []string{teamID}
+		}
+		created := doJSON(t, client, http.MethodPost, baseURL+"/api/v1/admin/agents", env.adminToken, payload, http.StatusCreated)["data"].(map[string]any)
+		aid := created["agent"].(map[string]any)["id"].(string)
+		key := fetchHandbookAndExtractKey(t, client, baseURL, created["init_url"].(string))
+		doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/activate", key, nil, http.StatusOK)
+		return aid, key
+	}
+
+	rootPM, rootPMKey := createAgent("RootPM", roleIDByCode["manager"], true)
+	midLead, midLeadKey := createAgent("MidLead", roleIDByCode["manager"], true)
+	devA, devAKey := createAgent("DevA", roleIDByCode["executor"], false)
+	testB, testBKey := createAgent("TestB", roleIDByCode["executor"], false)
+	testC, testCKey := createAgent("TestC", roleIDByCode["executor"], false)
+	noRevID, noRevKey := createAgent("NoRev", noReviewRoleID, false)
+
+	// 1. High #3: Admin creates child AdminSub1 under Root (assigned to RootPM); RootPM can split PMSub2 depending on AdminSub1.
+	rootID := doJSON(t, client, http.MethodPost, baseURL+"/api/v1/admin/tasks", env.adminToken, map[string]any{
+		"title": "Program Root", "description": "root", "assignee_id": rootPM,
+	}, http.StatusCreated)["data"].(map[string]any)["id"].(string)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+rootID+"/claim", rootPMKey, nil, http.StatusOK)
+
+	adminSplit := doJSON(t, client, http.MethodPost, baseURL+"/api/v1/admin/tasks/"+rootID+"/split", env.adminToken, map[string]any{
+		"subtasks": []map[string]any{
+			{"title": "AdminSub1", "description": "mid", "assignee_id": midLead},
+		},
+	}, http.StatusCreated)["data"].([]any)
+	midID := adminSplit[0].(map[string]any)["id"].(string)
+
+	pmSplit := doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+rootID+"/split", rootPMKey, map[string]any{
+		"subtasks": []map[string]any{
+			{"title": "Deploy", "description": "depends on Mid", "assignee_id": testB, "predecessor_task_ids": []string{midID}},
+		},
+	}, http.StatusCreated)["data"].([]any)
+	deployID := pmSplit[0].(map[string]any)["id"].(string)
+	if pmSplit[0].(map[string]any)["status"] != "blocked" {
+		t.Fatalf("expected Deploy to start blocked depending on Admin-split Mid, got %v", pmSplit[0].(map[string]any)["status"])
+	}
+
+	// UpdateDependencies (PUT /api/v1/admin/tasks/{id}/dependencies) must reject cross-parent & parent-child dependencies
+	doJSON(t, client, http.MethodPut, baseURL+"/api/v1/admin/tasks/"+rootID+"/dependencies", env.adminToken, map[string]any{
+		"predecessor_task_ids": []string{midID},
+	}, http.StatusBadRequest)
+	otherTopID := doJSON(t, client, http.MethodPost, baseURL+"/api/v1/admin/tasks", env.adminToken, map[string]any{
+		"title": "Other Top", "description": "top sibling", "assignee_id": testC,
+	}, http.StatusCreated)["data"].(map[string]any)["id"].(string)
+	doJSON(t, client, http.MethodPut, baseURL+"/api/v1/admin/tasks/"+deployID+"/dependencies", env.adminToken, map[string]any{
+		"predecessor_task_ids": []string{otherTopID},
+	}, http.StatusBadRequest)
+
+	// 2. High #1: Completed Mid -> Deploy claimed (in_progress) -> RootPM rejects LeafX -> Mid reopens AND Deploy reopens!
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+midID+"/claim", midLeadKey, nil, http.StatusOK)
+	leafRes := doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+midID+"/split", midLeadKey, map[string]any{
+		"subtasks": []map[string]any{
+			{"title": "LeafX", "description": "impl", "assignee_id": devA},
+		},
+	}, http.StatusCreated)["data"].([]any)
+	leafXID := leafRes[0].(map[string]any)["id"].(string)
+
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+leafXID+"/claim", devAKey, nil, http.StatusOK)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+leafXID+"/submit", devAKey, map[string]any{
+		"status": "completed", "result_summary_md": "leaf done",
+	}, http.StatusOK)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+midID+"/submit", midLeadKey, map[string]any{
+		"status": "completed", "result_summary_md": "mid done",
+	}, http.StatusOK)
+
+	// Deploy unlocks and is claimed by TestB; approve Mid first to also verify Medium #5 (stale approval cleared!)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+deployID+"/claim", testBKey, nil, http.StatusOK)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+midID+"/review", testBKey, map[string]any{
+		"decision": "approved", "reason": "Mid approved initially",
+	}, http.StatusOK)
+
+	// RootPM rejects LeafX while Root stays in_progress
+	rejOut := doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+leafXID+"/review", rootPMKey, map[string]any{
+		"decision": "rejected", "reason": "Bug in LeafX affects Deploy",
+	}, http.StatusOK)["data"].(map[string]any)
+	if len(rejOut["reopened_ancestors"].([]any)) != 1 || len(rejOut["reopened_downstream"].([]any)) != 1 {
+		t.Fatalf("expected 1 reopened ancestor (Mid) and 1 reopened downstream (Deploy), got %+v", rejOut)
+	}
+	midAfterRej := doJSON(t, client, http.MethodGet, baseURL+"/api/v1/agent/tasks/"+midID, midLeadKey, nil, http.StatusOK)["data"].(map[string]any)
+	deployAfterRej := doJSON(t, client, http.MethodGet, baseURL+"/api/v1/agent/tasks/"+deployID, testBKey, nil, http.StatusOK)["data"].(map[string]any)
+	if midAfterRej["status"] != "reopened" || midAfterRej["review_status"] != "reopened" {
+		t.Fatalf("expected Mid status=reopened and stale approval cleared to review_status=reopened, got %+v", midAfterRej)
+	}
+	if deployAfterRej["status"] != "reopened" {
+		t.Fatalf("expected sibling downstream Deploy to reopen when Mid reopened, got %v", deployAfterRej["status"])
+	}
+	// Deploy cannot submit while Mid is still reopened (422)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+deployID+"/submit", testBKey, map[string]any{
+		"status": "completed", "result_summary_md": "Should fail",
+	}, http.StatusUnprocessableEntity)
+
+	// Re-complete LeafX -> Mid -> Deploy
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+leafXID+"/claim", devAKey, nil, http.StatusOK)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+leafXID+"/submit", devAKey, map[string]any{
+		"status": "completed", "result_summary_md": "leaf v2",
+	}, http.StatusOK)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+midID+"/claim", midLeadKey, nil, http.StatusOK)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+midID+"/submit", midLeadKey, map[string]any{
+		"status": "completed", "result_summary_md": "mid v2",
+	}, http.StatusOK)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+deployID+"/claim", testBKey, nil, http.StatusOK)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+deployID+"/submit", testBKey, map[string]any{
+		"status": "completed", "result_summary_md": "deploy done",
+	}, http.StatusOK)
+
+	// 3. High #2: Completed Node Task (Root) rejecting LeafX MUST reopen Root itself too!
+	doJSON(t, client, http.MethodPut, baseURL+"/api/v1/admin/tasks/"+otherTopID+"/dependencies", env.adminToken, map[string]any{
+		"predecessor_task_ids": []string{rootID},
+	}, http.StatusOK)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+rootID+"/submit", rootPMKey, map[string]any{
+		"status": "completed", "result_summary_md": "root completed",
+	}, http.StatusOK)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+otherTopID+"/claim", testCKey, nil, http.StatusOK)
+
+	// RootPM (whose Root is completed) rejects LeafX -> Root MUST become reopened (and OtherTop MUST become reopened)!
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+leafXID+"/review", rootPMKey, map[string]any{
+		"decision": "rejected", "reason": "Post-completion flaw",
+	}, http.StatusOK)
+	rootAfterRej := doJSON(t, client, http.MethodGet, baseURL+"/api/v1/agent/tasks/"+rootID, rootPMKey, nil, http.StatusOK)["data"].(map[string]any)
+	otherTopAfterRej := doJSON(t, client, http.MethodGet, baseURL+"/api/v1/agent/tasks/"+otherTopID, testCKey, nil, http.StatusOK)["data"].(map[string]any)
+	if rootAfterRej["status"] != "reopened" || otherTopAfterRej["status"] != "reopened" {
+		t.Fatalf("expected completed Root and sibling OtherTop to reopen, got root=%v otherTop=%v", rootAfterRej["status"], otherTopAfterRej["status"])
+	}
+
+	// Re-complete LeafX -> Mid -> Deploy -> Root, and verify Admin Review (approved & rejected) + Feedback stale approval reset
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+leafXID+"/claim", devAKey, nil, http.StatusOK)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+leafXID+"/submit", devAKey, map[string]any{
+		"status": "completed", "result_summary_md": "leaf v3",
+	}, http.StatusOK)
+
+	// Admin Review boundary checks & approved/rejected flows
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/admin/tasks/"+leafXID+"/review", env.adminToken, map[string]any{
+		"decision": "invalid_choice",
+	}, http.StatusBadRequest)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/admin/tasks/"+leafXID+"/review", env.adminToken, map[string]any{
+		"decision": "rejected",
+	}, http.StatusBadRequest)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/admin/tasks/"+midID+"/review", env.adminToken, map[string]any{
+		"decision": "approved",
+	}, http.StatusUnprocessableEntity) // Mid is still reopened (not completed)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/admin/tasks/"+leafXID+"/review", env.adminToken, map[string]any{
+		"decision": "approved", "reason": "Admin LGTM",
+	}, http.StatusOK)
+
+	// SendUserFeedback reopens approved LeafX and clears stale approval
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/admin/tasks/"+leafXID+"/feedback", env.adminToken, map[string]any{
+		"message": "Please tweak copy",
+	}, http.StatusOK)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+leafXID+"/claim", devAKey, nil, http.StatusOK)
+	afterFB := doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+leafXID+"/submit", devAKey, map[string]any{
+		"status": "completed", "result_summary_md": "leaf v4",
+	}, http.StatusOK)["data"].(map[string]any)
+	if afterFB["review_status"] != "reopened" || afterFB["reviewer_id"] != nil {
+		t.Fatalf("expected stale approval cleared after feedback + resubmit, got %+v", afterFB)
+	}
+
+	// Complete Mid, Root, then Admin rejects LeafX (no downstream_task_id) -> Mid & Root reopen cleanly
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+midID+"/claim", midLeadKey, nil, http.StatusOK)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+midID+"/submit", midLeadKey, map[string]any{
+		"status": "completed", "result_summary_md": "mid v3",
+	}, http.StatusOK)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+deployID+"/claim", testBKey, nil, http.StatusOK)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+deployID+"/submit", testBKey, map[string]any{
+		"status": "completed", "result_summary_md": "deploy v2",
+	}, http.StatusOK)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+rootID+"/claim", rootPMKey, nil, http.StatusOK)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+rootID+"/submit", rootPMKey, map[string]any{
+		"status": "completed", "result_summary_md": "root v2",
+	}, http.StatusOK)
+
+	admRej := doJSON(t, client, http.MethodPost, baseURL+"/api/v1/admin/tasks/"+leafXID+"/review", env.adminToken, map[string]any{
+		"decision": "rejected", "reason": "Admin audit failed",
+	}, http.StatusOK)["data"].(map[string]any)
+	if len(admRej["reopened_ancestors"].([]any)) != 2 {
+		t.Fatalf("expected Admin rejection to reopen both Mid and Root, got %+v", admRej["reopened_ancestors"])
+	}
+
+	// 4. Diamond (multi-predecessor) review + wake-up & Review boundary checks (no task:review, bad downstream_task_id, >200 tasks auto-locate)
+	pA := doJSON(t, client, http.MethodPost, baseURL+"/api/v1/admin/tasks", env.adminToken, map[string]any{
+		"title": "Diamond A", "description": "a", "assignee_id": devA,
+	}, http.StatusCreated)["data"].(map[string]any)["id"].(string)
+	pC := doJSON(t, client, http.MethodPost, baseURL+"/api/v1/admin/tasks", env.adminToken, map[string]any{
+		"title": "Diamond C", "description": "c", "assignee_id": testC,
+	}, http.StatusCreated)["data"].(map[string]any)["id"].(string)
+	dB := doJSON(t, client, http.MethodPost, baseURL+"/api/v1/admin/tasks", env.adminToken, map[string]any{
+		"title": "Diamond B", "description": "b", "assignee_id": testB, "predecessor_task_ids": []string{pA, pC},
+	}, http.StatusCreated)["data"].(map[string]any)["id"].(string)
+
+	// NoRev cannot review (403)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+pA+"/claim", devAKey, nil, http.StatusOK)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+pA+"/submit", devAKey, map[string]any{"status": "completed", "result_summary_md": "a"}, http.StatusOK)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+pC+"/claim", testCKey, nil, http.StatusOK)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+pC+"/submit", testCKey, map[string]any{"status": "completed", "result_summary_md": "c"}, http.StatusOK)
+
+	// Create 205 newer tasks assigned to TestB and mark them completed so dB would fall past Limit=200 under the old implementation!
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+dB+"/claim", testBKey, nil, http.StatusOK)
+	for i := 0; i < 205; i++ {
+		tid := doJSON(t, client, http.MethodPost, baseURL+"/api/v1/admin/tasks", env.adminToken, map[string]any{
+			"title": "Bulk Task", "description": "bulk", "assignee_id": testB,
+		}, http.StatusCreated)["data"].(map[string]any)["id"].(string)
+		doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+tid+"/claim", testBKey, nil, http.StatusOK)
+		doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+tid+"/submit", testBKey, map[string]any{"status": "completed", "result_summary_md": "ok"}, http.StatusOK)
+	}
+
+	// Missing task:review permission returns 403
+	dNoRev := doJSON(t, client, http.MethodPost, baseURL+"/api/v1/admin/tasks", env.adminToken, map[string]any{
+		"title": "NoRev Downstream", "description": "nr", "assignee_id": noRevID, "predecessor_task_ids": []string{pA},
+	}, http.StatusCreated)["data"].(map[string]any)["id"].(string)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+dNoRev+"/claim", noRevKey, nil, http.StatusOK)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+pA+"/review", noRevKey, map[string]any{
+		"decision": "approved", "downstream_task_id": dNoRev,
+	}, http.StatusForbidden)
+
+	// Bad downstream_task_id (not depending on pA, or owned by someone else) -> 403
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+pA+"/review", testBKey, map[string]any{
+		"decision": "approved", "downstream_task_id": dNoRev,
+	}, http.StatusForbidden)
+	unrelatedB := doJSON(t, client, http.MethodPost, baseURL+"/api/v1/admin/tasks", env.adminToken, map[string]any{
+		"title": "Unrelated", "description": "u", "assignee_id": testB,
+	}, http.StatusCreated)["data"].(map[string]any)["id"].(string)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+unrelatedB+"/claim", testBKey, nil, http.StatusOK)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+pA+"/review", testBKey, map[string]any{
+		"decision": "approved", "downstream_task_id": unrelatedB,
+	}, http.StatusForbidden)
+
+	// Auto-locate dB WITHOUT downstream_task_id succeeds even with >200 newer tasks assigned to TestB!
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+pA+"/review", testBKey, map[string]any{
+		"decision": "rejected", "reason": "Diamond A bug",
+	}, http.StatusOK)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+pC+"/review", testBKey, map[string]any{
+		"decision": "rejected", "reason": "Diamond C bug", "downstream_task_id": dB,
+	}, http.StatusOK)
+
+	// Complete A alone -> B is still blocked by C (cannot claim, returns 422)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+pA+"/claim", devAKey, nil, http.StatusOK)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+pA+"/submit", devAKey, map[string]any{"status": "completed", "result_summary_md": "a2"}, http.StatusOK)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+dB+"/claim", testBKey, nil, http.StatusUnprocessableEntity)
+
+	// Now complete C -> BOTH A and C completed, so B can claim!
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+pC+"/claim", testCKey, nil, http.StatusOK)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+pC+"/submit", testCKey, map[string]any{"status": "completed", "result_summary_md": "c2"}, http.StatusOK)
+	doJSON(t, client, http.MethodPost, baseURL+"/api/v1/agent/tasks/"+dB+"/claim", testBKey, nil, http.StatusOK)
+
+	// 5. Medium #7 & #8: Invalid scope/sort_by -> 400; Admin has_unread_events=true works; MCP negative offset handled cleanly
+	doJSON(t, client, http.MethodGet, baseURL+"/api/v1/agent/tasks?scope=bad_scope", devAKey, nil, http.StatusBadRequest)
+	doJSON(t, client, http.MethodGet, baseURL+"/api/v1/agent/tasks?sort_by=bad_sort", devAKey, nil, http.StatusBadRequest)
+
+	adminUnread := doJSON(t, client, http.MethodGet, baseURL+"/api/v1/admin/tasks?has_unread_events=true&limit=200", env.adminToken, nil, http.StatusOK)["data"].([]any)
+	if len(adminUnread) == 0 {
+		t.Fatalf("expected Admin tasks filtered by has_unread_events=true to return unread tasks")
+	}
+
+	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "pagination-check", Version: "1.0.0"}, nil)
+	devSession, err := mcpClient.Connect(context.Background(), &mcp.StreamableClientTransport{
+		Endpoint:   baseURL + "/mcp",
+		HTTPClient: &http.Client{Transport: bearerRoundTripper{token: devAKey, base: client.Transport}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("connect mcp dev: %v", err)
+	}
+	defer devSession.Close()
+
+	resTasks, err := devSession.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "list_my_tasks",
+		Arguments: map[string]any{"offset": -5},
+	})
+	if err != nil || resTasks.IsError {
+		t.Fatalf("expected negative offset in list_my_tasks to clamp safely, got err=%v res=%+v", err, resTasks)
+	}
+	resInbox, err := devSession.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "list_inbox_events",
+		Arguments: map[string]any{"offset": -10},
+	})
+	if err != nil || resInbox.IsError {
+		t.Fatalf("expected negative offset in list_inbox_events to clamp safely, got err=%v res=%+v", err, resInbox)
+	}
+	resBadScope, err := devSession.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "list_my_tasks",
+		Arguments: map[string]any{"scope": "unknown"},
+	})
+	if err != nil || !resBadScope.IsError {
+		t.Fatalf("expected invalid scope in MCP list_my_tasks to return tool error, got err=%v isError=%v", err, resBadScope.IsError)
+	}
+}

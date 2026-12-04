@@ -11,10 +11,11 @@ import (
 	"bossdesk/internal/shared/crypto"
 	"bossdesk/internal/shared/db"
 	apperr "bossdesk/internal/shared/errors"
+	"bossdesk/internal/shared/httpkit"
 )
 
 const (
-	AdminActorID = "admin"
+	AdminActorID = httpkit.AdminActorID
 	tokenTTL     = 7 * 24 * time.Hour
 )
 

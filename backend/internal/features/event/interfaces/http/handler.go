@@ -27,7 +27,7 @@ func (h *Handler) ListInbox(w http.ResponseWriter, r *http.Request) {
 	taskID := r.URL.Query().Get("task_id")
 	limit, offset := httpkit.ParseLimitOffset(r, 50, 200)
 
-	events, err := h.svc.ListInbox(r.Context(), p.ActorID, unreadOnly, taskID, limit, offset)
+	events, err := h.svc.ListInbox(r.Context(), p.EffectiveActorID(), unreadOnly, taskID, limit, offset)
 	if err != nil {
 		httpkit.WriteError(w, r, err, p.IsAdmin)
 		return
@@ -50,7 +50,7 @@ func (h *Handler) Ack(w http.ResponseWriter, r *http.Request) {
 		httpkit.WriteError(w, r, err, p.IsAdmin)
 		return
 	}
-	count, err := h.svc.MarkRead(r.Context(), p.ActorID, req.EventIDs)
+	count, err := h.svc.MarkRead(r.Context(), p.EffectiveActorID(), req.EventIDs)
 	if err != nil {
 		httpkit.WriteError(w, r, err, p.IsAdmin)
 		return

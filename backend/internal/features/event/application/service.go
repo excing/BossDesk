@@ -111,7 +111,7 @@ func (s *Service) Record(ctx context.Context, cmd RecordCommand) (*domain.Event,
 	pendingJobs := make([]webhookJob, 0, len(recipients))
 	for _, rID := range recipients {
 		status := "none"
-		if rID != "admin" && s.webhookProvider != nil {
+		if rID != httpkit.AdminActorID && s.webhookProvider != nil {
 			if _, _, ok, err := s.webhookProvider.GetWebhookTarget(ctx, rID); err == nil && ok {
 				status = "pending"
 				pendingJobs = append(pendingJobs, webhookJob{

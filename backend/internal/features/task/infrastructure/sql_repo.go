@@ -121,7 +121,7 @@ func (r *SQLRepository) List(ctx context.Context, filter domain.ListFilter) ([]d
 		where = append(where, `id IN (
 			WITH RECURSIVE owned_tree(id) AS (
 				SELECT id FROM tasks WHERE assignee_id = ?
-				UNION ALL
+				UNION
 				SELECT t.id FROM tasks t JOIN owned_tree ot ON t.parent_task_id = ot.id
 			)
 			SELECT id FROM owned_tree
@@ -164,7 +164,11 @@ func (r *SQLRepository) List(ctx context.Context, filter domain.ListFilter) ([]d
 	if limit <= 0 {
 		limit = 50
 	}
-	args = append(args, limit, filter.Offset)
+	offset := filter.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	args = append(args, limit, offset)
 
 	q := r.db.Rebind(`
 		SELECT ` + taskSelectCols + `
@@ -235,6 +239,49 @@ func (r *SQLRepository) ListPredecessorIDs(ctx context.Context, taskID string) (
 
 func (r *SQLRepository) ListSuccessorIDs(ctx context.Context, predecessorTaskID string) ([]string, error) {
 	return r.listIDs(ctx, "SELECT task_id FROM task_dependencies WHERE predecessor_task_id = ? ORDER BY created_at ASC", predecessorTaskID)
+}
+
+// FindActiveDependentTask locates the caller's most recently updated in_progress/reopened direct downstream task.
+func (r *SQLRepository) FindActiveDependentTask(ctx context.Context, predecessorTaskID, assigneeID string) (*domain.Task, error) {
+	q := r.db.Rebind(`
+		SELECT ` + taskSelectCols + `
+		FROM tasks
+		WHERE id IN (SELECT task_id FROM task_dependencies WHERE predecessor_task_id = ?)
+		  AND assignee_id = ?
+		  AND status IN (?, ?)
+		ORDER BY updated_at DESC
+		LIMIT 1
+	`)
+	row := r.db.Executor(ctx).QueryRowContext(ctx, q, predecessorTaskID, assigneeID, domain.StatusInProgress, domain.StatusReopened)
+	t, err := scanTask(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, apperr.Internal("find active dependent task", err)
+	}
+	return &t, nil
+}
+
+// LockTree serializes state-changing tree operations under PostgreSQL by locking the root task row FOR UPDATE.
+func (r *SQLRepository) LockTree(ctx context.Context, taskID string) error {
+	if r.db.Dialect != db.DialectPostgres || strings.TrimSpace(taskID) == "" {
+		return nil
+	}
+	q := r.db.Rebind(`
+		SELECT id FROM tasks
+		WHERE id = COALESCE((SELECT root_task_id FROM tasks WHERE id = ?), ?)
+		FOR UPDATE
+	`)
+	var lockedID string
+	err := r.db.Executor(ctx).QueryRowContext(ctx, q, taskID, taskID).Scan(&lockedID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return apperr.Internal("lock task tree", err)
+	}
+	return nil
 }
 
 func (r *SQLRepository) ListChildTasks(ctx context.Context, parentTaskID string) ([]domain.Task, error) {

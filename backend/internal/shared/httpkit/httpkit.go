@@ -11,11 +11,22 @@ import (
 	"bossdesk/internal/shared/i18n"
 )
 
-// Principal identifies the authenticated caller (either "admin" or an Agent ID).
+// AdminActorID is the canonical actor and event recipient identifier for the single administrator.
+const AdminActorID = "admin"
+
+// Principal identifies the authenticated caller ("admin" or an Agent ID).
 type Principal struct {
 	IsAdmin     bool
 	ActorID     string // "admin" or agent UUID
 	Permissions map[string]struct{}
+}
+
+// EffectiveActorID returns the canonical actor/recipient identifier for this caller.
+func (p Principal) EffectiveActorID() string {
+	if p.IsAdmin {
+		return AdminActorID
+	}
+	return p.ActorID
 }
 
 type principalCtxKey struct{}

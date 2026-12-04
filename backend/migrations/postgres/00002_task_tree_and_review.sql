@@ -6,7 +6,15 @@ ALTER TABLE tasks ADD COLUMN review_reason TEXT NOT NULL DEFAULT '';
 ALTER TABLE tasks ADD COLUMN reviewer_id VARCHAR(64) NULL;
 ALTER TABLE tasks ADD COLUMN reviewed_at BIGINT NULL;
 
-UPDATE tasks SET root_task_id = id WHERE parent_task_id IS NULL AND root_task_id IS NULL;
+WITH RECURSIVE tree_roots(id, root_id) AS (
+    SELECT id, id AS root_id FROM tasks WHERE parent_task_id IS NULL
+    UNION
+    SELECT t.id, tr.root_id FROM tasks t JOIN tree_roots tr ON t.parent_task_id = tr.id
+)
+UPDATE tasks
+SET root_task_id = tree_roots.root_id
+FROM tree_roots
+WHERE tasks.id = tree_roots.id AND tasks.root_task_id IS NULL;
 
 CREATE INDEX IF NOT EXISTS idx_tasks_root_id ON tasks(root_task_id);
 -- +goose StatementEnd

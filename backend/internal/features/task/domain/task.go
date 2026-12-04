@@ -80,6 +80,16 @@ func (t Task) IsTerminal() bool {
 	return t.Status == StatusCompleted || t.Status == StatusFailed || t.Status == StatusCancelled
 }
 
+// ResetStaleApproval clears an earlier review approval when a task is reopened indirectly or re-completed.
+func (t *Task) ResetStaleApproval() {
+	if t.ReviewStatus == ReviewApproved {
+		t.ReviewStatus = ReviewReopened
+		t.ReviewReason = ""
+		t.ReviewerID = nil
+		t.ReviewedAt = nil
+	}
+}
+
 func IsValidPriority(p string) bool {
 	switch p {
 	case PriorityLow, PriorityMedium, PriorityHigh, PriorityUrgent:
@@ -172,6 +182,8 @@ type Repository interface {
 	SetDependencies(ctx context.Context, taskID string, predecessorIDs []string, createdAt int64) error
 	ListPredecessorIDs(ctx context.Context, taskID string) ([]string, error)
 	ListSuccessorIDs(ctx context.Context, predecessorTaskID string) ([]string, error)
+	FindActiveDependentTask(ctx context.Context, predecessorTaskID, assigneeID string) (*Task, error)
+	LockTree(ctx context.Context, taskID string) error
 	ListChildTasks(ctx context.Context, parentTaskID string) ([]Task, error)
 	SummarizeSubtasks(ctx context.Context, parentTaskIDs []string) (map[string]SubtaskSummary, error)
 	AllPredecessorsCompleted(ctx context.Context, taskID string) (bool, error)

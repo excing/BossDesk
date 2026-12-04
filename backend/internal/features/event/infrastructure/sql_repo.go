@@ -57,6 +57,12 @@ func (r *SQLRepository) Create(ctx context.Context, evt domain.Event, recipients
 }
 
 func (r *SQLRepository) ListInbox(ctx context.Context, recipientID string, unreadOnly bool, taskID string, limit, offset int) ([]domain.InboxEvent, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if offset < 0 {
+		offset = 0
+	}
 	var where []string
 	var args []any
 	where = append(where, "er.recipient_id = ?")
