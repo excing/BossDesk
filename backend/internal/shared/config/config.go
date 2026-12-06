@@ -29,6 +29,7 @@ type Config struct {
 	DefaultAdminPass string
 	PublicBaseURL    string
 	CORSOrigins      []string
+	WebDir           string
 }
 
 // Load reads configuration from optional .env files and process environment variables.
@@ -104,6 +105,7 @@ func Load() (*Config, error) {
 		DefaultAdminPass: adminPass,
 		PublicBaseURL:    strings.TrimRight(getEnv("BOSSDESK_PUBLIC_BASE_URL", "http://localhost:8080"), "/"),
 		CORSOrigins:      cors,
+		WebDir:           strings.TrimSpace(os.Getenv("BOSSDESK_WEB_DIR")),
 	}, nil
 }
 

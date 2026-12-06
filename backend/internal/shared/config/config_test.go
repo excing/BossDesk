@@ -24,6 +24,7 @@ func clearBossDeskEnv(t *testing.T) {
 		"BOSSDESK_ADMIN_PASSWORD",
 		"BOSSDESK_PUBLIC_BASE_URL",
 		"BOSSDESK_CORS_ORIGINS",
+		"BOSSDESK_WEB_DIR",
 	}
 	for _, k := range keys {
 		t.Setenv(k, "")
@@ -179,6 +180,7 @@ BOSSDESK_CORS_ORIGINS=https://a.example.com, https://b.example.com
 BOSSDESK_JWT_SECRET=prod-jwt-secret-0123456789
 BOSSDESK_MASTER_KEY=prod-master-key-0123456789
 BOSSDESK_ADMIN_PASSWORD=super-strong-pass-99
+BOSSDESK_WEB_DIR=/tmp/bossdesk-web
 `
 	if err := os.WriteFile(filepath.Join(prodDir, ".env"), []byte(prodEnv), 0o600); err != nil {
 		t.Fatalf("write prod .env: %v", err)
@@ -193,5 +195,8 @@ BOSSDESK_ADMIN_PASSWORD=super-strong-pass-99
 	}
 	if len(cfg.CORSOrigins) != 2 || cfg.CORSOrigins[0] != "https://a.example.com" || cfg.CORSOrigins[1] != "https://b.example.com" {
 		t.Fatalf("unexpected CORSOrigins: %+v", cfg.CORSOrigins)
+	}
+	if cfg.WebDir != "/tmp/bossdesk-web" {
+		t.Fatalf("expected WebDir=/tmp/bossdesk-web, got %q", cfg.WebDir)
 	}
 }

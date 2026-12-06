@@ -234,6 +234,9 @@ func buildRouter(
 	r.With(agentH.RequireAgent).Handle("/mcp/sse", mcpBundle.SSE)
 	r.With(agentH.RequireAgent).Handle("/mcp/messages", mcpBundle.SSE)
 
+	// Frontend static assets and SPA catch-all fallback (mounted last)
+	mountSPA(r, cfg.WebDir)
+
 	return r
 }
 

@@ -3,3 +3,5 @@
 !.env.example
 backend/data/
 data/
+frontend/node_modules/
+frontend/dist/
